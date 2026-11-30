@@ -1,6 +1,7 @@
 # Ounce Avatar Tool
 
-## I AM NOT RESPONSIBLE IF YOU BRICK YOUR CONSOLE!
+> [!WARNING]
+> I am not responsible for any bricks that occur. Additionally, changing your avatar to a custom image will result in a console ban if you go online. Do not use this tool if this is a concern! 
 
 Simple tool to change the avatar of a profile on your Switch 2 to a JPG from your SD card.
 
