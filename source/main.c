@@ -8,31 +8,38 @@
 #include <strings.h>
 
 #define AVATAR_DIR      "sdmc:/avatars"
-#define LOG_PATH        "sdmc:/avatars/avatar-tool.log"
-#define REQUIRED_SIZE   256
+#define REQUIRED_SIZE   512
 #define MAX_USERS       ACC_USER_LIST_SIZE
 #define VISIBLE_ROWS    30
 
 #define CMD_ACC_SU_GET_PROFILE_EDITOR  205
-#define CMD_EDITOR_STORE_WITH_IMAGE    101
+#define CMD_EDITOR_STORE_WITH_LARGE_IMAGE 110
 
 static PadState g_pad;
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char *fmt, ...) {
-    char line[256];
+    char line[512];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
 
     printf("%s\n", line);
-    FILE *log = fopen(LOG_PATH, "a");
-    if (log) {
-        fprintf(log, "%s\n", line);
-        fclose(log);
-    }
     consoleUpdate(NULL);
+}
+
+static bool wait_after(bool allow_retry) {
+    printf(allow_retry ? "\n[A] try again   [+] exit\n" : "\n[+] exit\n");
+    consoleUpdate(NULL);
+    while (appletMainLoop()) {
+        padUpdate(&g_pad);
+        u64 down = padGetButtonsDown(&g_pad);
+        if (allow_retry && (down & HidNpadButton_A)) return true;
+        if (down & HidNpadButton_Plus) return false;
+        consoleUpdate(NULL);
+    }
+    return false;
 }
 
 static int pick(const char *title, const char **items, int count) {
@@ -50,7 +57,7 @@ static int pick(const char *title, const char **items, int count) {
         for (int i = start; i < end; i++)
             printf("%s %s\n", i == sel ? ">" : " ", items[i]);
         if (end < count) printf("  ...\n");
-        printf("\n[A] select   [B] quit\n");
+        printf("\n[A] select   [+] quit\n");
         consoleUpdate(NULL);
 
         while (appletMainLoop()) {
@@ -59,7 +66,7 @@ static int pick(const char *title, const char **items, int count) {
             if (down & HidNpadButton_Down) { sel = (sel + 1) % count; break; }
             if (down & HidNpadButton_Up)   { sel = (sel + count - 1) % count; break; }
             if (down & HidNpadButton_A)    return sel;
-            if (down & (HidNpadButton_B | HidNpadButton_Plus)) return -1;
+            if (down & HidNpadButton_Plus) return -1;
         }
         if (!appletMainLoop()) return -1;
     }
@@ -109,9 +116,9 @@ static Result getProfileEditor(AccountUid uid, Service *out) {
     );
 }
 
-static Result editorStoreWithImage(Service *editor, const AccountProfileBase *base,
+static Result editorStoreWithLargeImage(Service *editor, const AccountProfileBase *base,
                                    const AccountUserData *userdata, const void *img, size_t len) {
-    return serviceDispatchIn(editor, CMD_EDITOR_STORE_WITH_IMAGE, *base,
+    return serviceDispatchIn(editor, CMD_EDITOR_STORE_WITH_LARGE_IMAGE, *base,
         .buffer_attrs = {
             SfBufferAttr_In | SfBufferAttr_HipcPointer | SfBufferAttr_FixedSize,
             SfBufferAttr_In | SfBufferAttr_HipcMapAlias,
@@ -140,9 +147,9 @@ static Result apply_avatar(AccountUid uid, const u8 *jpg, size_t jpg_size) {
     rc = getProfileEditor(uid, &editor);
     if (R_FAILED(rc)) { say("GetProfileEditor failed: 0x%x", rc); return rc; }
 
-    rc = editorStoreWithImage(&editor, &base, &userdata, jpg, jpg_size);
+    rc = editorStoreWithLargeImage(&editor, &base, &userdata, jpg, jpg_size);
     serviceClose(&editor);
-    if (R_FAILED(rc)) say("StoreWithImage failed: 0x%x", rc);
+    if (R_FAILED(rc)) say("StoreWithLargeImage failed: 0x%x", rc);
     return rc;
 }
 
@@ -162,25 +169,26 @@ static int has_jpeg_extension(const char *name) {
            (l > 5 && !strcasecmp(name + l - 5, ".jpeg"));
 }
 
-int main(void) {
-    consoleInit(NULL);
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&g_pad);
-
+static int run_session(void) {
+    int quit = 0;
     char **files = NULL;
     int nfiles = 0;
     int cap = 0;
+    u8 *jpg = NULL;
+    size_t jpg_size = 0;
+    char path[512];
+    int fi = 0;
+    int w = 0, h = 0, prog = 0;
+    AccountUid uid;
+    char target[64] = "selected user";
+    bool have_user = false;
+    PselUserSelectionSettings psel;
+    Result rc;
 
-    say("avatar-tool starting");
-
-    Result rc = accountInitialize(AccountServiceType_Administrator);
-    if (R_FAILED(rc)) {
-        say("accountInitialize failed: 0x%x", rc);
-        goto done;
-    }
+    consoleClear();
 
     DIR *dir = opendir(AVATAR_DIR);
-    if (!dir) { say("Cannot open " AVATAR_DIR " (create it and add a 256x256 .jpg)"); goto cleanup; }
+    if (!dir) { say("Cannot open " AVATAR_DIR " (create it and add a 512x512 .jpg)"); goto end; }
     struct dirent *ent;
     while ((ent = readdir(dir))) {
         if (!has_jpeg_extension(ent->d_name)) continue;
@@ -196,29 +204,21 @@ int main(void) {
         files[nfiles++] = copy;
     }
     closedir(dir);
-    if (nfiles == 0) { say("No .jpg files found in " AVATAR_DIR); goto cleanup; }
+    if (nfiles == 0) { say("No .jpg files found in " AVATAR_DIR); goto end; }
 
-    int fi = pick("Choose a 256x256 JPEG", (const char **)files, nfiles);
-    if (fi < 0) goto cleanup;
+    fi = pick("Choose a 512x512 JPEG", (const char **)files, nfiles);
+    consoleClear();
+    if (fi < 0) { quit = 1; goto end; }
 
-    char path[256];
     snprintf(path, sizeof(path), AVATAR_DIR "/%s", files[fi]);
+    jpg = read_file(path, &jpg_size);
+    if (!jpg) { say("Could not read %s", path); goto end; }
 
-    size_t jpg_size = 0;
-    u8 *jpg = read_file(path, &jpg_size);
-    if (!jpg) { say("Could not read %s", path); goto cleanup; }
+    if (jpeg_info(jpg, jpg_size, &w, &h, &prog) != 0) { say("%s is not a valid JPEG", files[fi]); goto end; }
+    if (w != REQUIRED_SIZE || h != REQUIRED_SIZE)     { say("Image is %dx%d, must be %dx%d", w, h, REQUIRED_SIZE, REQUIRED_SIZE); goto end; }
+    if (prog)                                         { say("Progressive JPEG not supported; re-save as baseline"); goto end; }
 
-    int w = 0, h = 0, prog = 0;
-    if (jpeg_info(jpg, jpg_size, &w, &h, &prog) != 0) { say("%s is not a valid JPEG", files[fi]); free(jpg); goto cleanup; }
-    if (w != REQUIRED_SIZE || h != REQUIRED_SIZE)     { say("Image is %dx%d, must be %dx%d", w, h, REQUIRED_SIZE, REQUIRED_SIZE); free(jpg); goto cleanup; }
-    if (prog)                                         { say("Progressive JPEG not supported; re-save as baseline"); free(jpg); goto cleanup; }
-
-    AccountUid uid;
     memset(&uid, 0, sizeof(uid));
-    char target[64] = "selected user";
-    bool have_user = false;
-
-    PselUserSelectionSettings psel;
     memset(&psel, 0, sizeof(psel));
     rc = pselShowUserSelector(&uid, &psel);
     if (R_SUCCEEDED(rc) && accountUidIsValid(&uid)) {
@@ -231,39 +231,54 @@ int main(void) {
     if (!have_user) {
         AccountUid uids[MAX_USERS];
         s32 nusers = 0;
-        rc = accountListAllUsers(uids, MAX_USERS, &nusers);
-        if (R_FAILED(rc) || nusers == 0) { say("accountListAllUsers failed: 0x%x", rc); free(jpg); goto cleanup; }
-
-        static char names[MAX_USERS][64];
+        char names[MAX_USERS][64];
         const char *name_ptrs[MAX_USERS];
+        int ui;
+
+        rc = accountListAllUsers(uids, MAX_USERS, &nusers);
+        if (R_FAILED(rc) || nusers == 0) { say("accountListAllUsers failed: 0x%x", rc); goto end; }
+
         for (s32 i = 0; i < nusers; i++) {
             snprintf(names[i], sizeof(names[i]), "User %d", i + 1);
             nickname_of(uids[i], names[i], sizeof(names[i]));
             name_ptrs[i] = names[i];
         }
 
-        int ui = pick("Apply to which user?", name_ptrs, nusers);
-        if (ui < 0) { free(jpg); goto cleanup; }
+        ui = pick("Apply to which user?", name_ptrs, nusers);
+        consoleClear();
+        if (ui < 0) { quit = 1; goto end; }
         uid = uids[ui];
         snprintf(target, sizeof(target), "%s", names[ui]);
     }
 
     say("Applying %s to %s ...", files[fi], target);
     rc = apply_avatar(uid, jpg, jpg_size);
-    free(jpg);
     if (R_SUCCEEDED(rc)) say("Avatar changed, please reboot for it to fully take effect.");
 
-cleanup:
-    accountExit();
-done:
+end:
+    free(jpg);
     for (int i = 0; i < nfiles; i++) free(files[i]);
     free(files);
-    say("Press + to exit.");
-    while (appletMainLoop()) {
-        padUpdate(&g_pad);
-        if (padGetButtonsDown(&g_pad) & HidNpadButton_Plus) break;
-        consoleUpdate(NULL);
+    return quit;
+}
+
+int main(void) {
+    consoleInit(NULL);
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&g_pad);
+
+    Result rc = accountInitialize(AccountServiceType_Administrator);
+    if (R_FAILED(rc)) {
+        say("accountInitialize failed: 0x%x", rc);
+        wait_after(false);
+    } else {
+        for (;;) {
+            if (run_session()) break;
+            if (!wait_after(true)) break;
+        }
+        accountExit();
     }
+
     consoleExit(NULL);
     return 0;
 }

@@ -43,10 +43,10 @@ SOURCES		:=	source
 DATA		:=	data
 INCLUDES	:=	include
 
-APP_VERSION := 1.0.0
+APP_VERSION := 1.1.0
 APP_TITLE   := Ounce Avatar Tool
 APP_AUTHOR  := 0400c3f0006e000
-NO_ICON     := 1
+ICON        := icon.jpg
 
 #---------------------------------------------------------------------------------
 # options for code generation
